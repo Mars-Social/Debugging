@@ -9,6 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routes.analysis import get_exchange_service
 from backend.api.routes.analysis import router as analysis_router
 from backend.api.routes.community import router as community_router
+from backend.market_movers import router as market_movers_router
+from backend.news_service import router as news_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,6 +69,8 @@ app.add_middleware(
 
 app.include_router(analysis_router)
 app.include_router(community_router)
+app.include_router(market_movers_router)
+app.include_router(news_router)
 
 
 @app.get("/", tags=["Root"])
