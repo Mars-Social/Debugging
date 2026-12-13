@@ -9,6 +9,7 @@ from bridge.websocket_server import UIBridgeServer
 from intelligence.indicators import fetch_multi_timeframe_indicators
 from intelligence.rag_pipeline import RAGPipeline
 from intelligence.reasoning_engine import ReasoningEngine
+from news_service import get_real_market_news
 from portfolio.paper_trader import PaperTrader
 
 logging.basicConfig(
@@ -75,6 +76,42 @@ class DebuggingTerminal:
         except Exception as e:
             print(f"Gabim në marrjen e çmimit për {clean_symbol}: {e}")
             return None
+
+    async def fetch_market_news(self, symbol: Optional[str] = None, limit: int = 8) -> None:
+        clean_symbol = symbol.upper().strip() if symbol else "BTC/USDT"
+        print(f"Duke tërhequr lajmet reale të tregut për {clean_symbol}...")
+        try:
+            loop = asyncio.get_running_loop()
+            articles = await loop.run_in_executor(
+                None,
+                lambda: get_real_market_news(symbol=clean_symbol, limit=limit),
+            )
+            if not articles:
+                print("Nuk u gjetën lajme për momentin.")
+                return
+
+            print(f"--- LAJMET E TREGUT ({clean_symbol}) ---")
+            for idx, item in enumerate(articles, start=1):
+                title = item.get("title", "Pa titull")
+                source = item.get("source", "Burim")
+                time_ago = item.get("timeAgo", "")
+                summary = item.get("summary", "")
+                url = item.get("url", "")
+                print(f"{idx}. [{source}] {title} ({time_ago})")
+                if summary:
+                    print(f"   {summary}")
+                if url:
+                    print(f"   Link: {url}")
+            print("--------------------------------------")
+
+            if self.ui_bridge:
+                await self.ui_bridge.broadcast({
+                    "type": "news",
+                    "symbol": clean_symbol,
+                    "data": articles,
+                })
+        except Exception as e:
+            print(f"Gabim gjatë marrjes së lajmeve: {e}")
 
     async def query_knowledge_base(self, query_text: str) -> None:
         if not self.rag:
@@ -227,6 +264,7 @@ class DebuggingTerminal:
         print("Komandat e disponueshme:")
         print("  status                       - Shfaq gjendjen e sistemit")
         print("  price [simbol]               - Shfaq çmimin real")
+        print("  news [simbol]                - Shfaq lajme reale nga gazetat dhe Debugging")
         print("  ask [pyetja]                 - Pyet dokumentet PDF në Knowledge Base")
         print("  analyze [simb] [strat]       - Analizë e kombinuar Multi-Timeframe & RAG")
         print("  trade [simb] [L/S] [usd]     - Hap pozicion Paper Trading")
@@ -251,7 +289,7 @@ class DebuggingTerminal:
                     logger.info("Komanda exit u ekzekutua.")
                     break
                 elif cmd == "help":
-                    print("Komandat: status, price, ask, analyze, trade, portfolio, close, help, exit")
+                    print("Komandat: status, price, news, ask, analyze, trade, portfolio, close, help, exit")
                 elif cmd == "status":
                     bursa_status = "Lidhur" if self.exchange else "Pa lidhje"
                     rag_status = "Aktiv" if self.rag else "Jo aktiv"
@@ -273,6 +311,8 @@ class DebuggingTerminal:
                             print(f"Çmimi Aktual për {clean_arg}: ${p:,.2f}")
                     else:
                         print("Përdorimi: price BTC/USDT")
+                elif cmd == "news":
+                    await self.fetch_market_news(symbol=arg if arg else "BTC/USDT", limit=8)
                 elif cmd == "ask":
                     if arg:
                         await self.query_knowledge_base(arg)
