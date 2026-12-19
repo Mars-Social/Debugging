@@ -85,6 +85,7 @@ class PaperTrader:
         amount_usd: float,
         sl: float,
         tp: float,
+        leverage: float = 1.0
     ) -> str:
         clean_symbol = str(symbol or "").upper().strip()
         clean_side = str(side or "").upper().strip()
@@ -122,6 +123,7 @@ class PaperTrader:
             "amount_usd": amount_val,
             "stop_loss": sl_val,
             "take_profit": tp_val,
+            "leverage": float(leverage),
         }
         self.positions.append(position)
         self.save_state()
@@ -160,8 +162,10 @@ class PaperTrader:
 
         if side == "LONG":
             pnl_percentage = (exit_val - entry) / entry
+            pnl_percentage *= float(target_pos.get("leverage", 1.0))
         else:
             pnl_percentage = (entry - exit_val) / entry
+            pnl_percentage *= float(target_pos.get("leverage", 1.0))
 
         pnl_usd = amount * pnl_percentage
         returned_balance = max(0.0, amount + pnl_usd)
