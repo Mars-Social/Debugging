@@ -11,6 +11,8 @@ from intelligence.rag_pipeline import RAGPipeline
 from intelligence.reasoning_engine import ReasoningEngine
 from news_service import get_real_market_news
 from portfolio.paper_trader import PaperTrader
+from backend.api.routes.strategy import router as strategy_router
+app.include_router(strategy_router)
 
 logging.basicConfig(
     level=logging.INFO,
