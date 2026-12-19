@@ -9,6 +9,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routes.analysis import get_exchange_service
 from backend.api.routes.analysis import router as analysis_router
 from backend.api.routes.community import router as community_router
+from backend.api.routes.portfolio import router as portfolio_router
+from backend.api.routes.strategy import router as strategy_router
+from backend.api.routes.terminal import router as terminal_router
 from backend.market_movers import router as market_movers_router
 from backend.news_service import router as news_router
 
@@ -71,6 +74,9 @@ app.include_router(analysis_router)
 app.include_router(community_router)
 app.include_router(market_movers_router)
 app.include_router(news_router)
+app.include_router(strategy_router)
+app.include_router(terminal_router)
+app.include_router(portfolio_router)
 
 
 @app.get("/", tags=["Root"])
