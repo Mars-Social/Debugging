@@ -13,6 +13,8 @@ from news_service import get_real_market_news
 from portfolio.paper_trader import PaperTrader
 from backend.api.routes.strategy import router as strategy_router
 app.include_router(strategy_router)
+from backend.api.routes.terminal import router as terminal_router
+app.include_router(terminal_router)
 
 logging.basicConfig(
     level=logging.INFO,
