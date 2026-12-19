@@ -1,5 +1,7 @@
 import logging
-from typing import Any, Dict, List
+import math
+import re
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -15,13 +17,48 @@ router = APIRouter(prefix="/api/analysis", tags=["Strategy Drawing"])
 # Duhet të përputhet me BACKEND_CANDLE_COUNT te StrategyOverlay.kt
 CANDLE_COUNT = 80
 MAX_ZONES_DRAWN = 4
+MAX_LEVERAGE = 10  # i njëjti limit si RiskManager
+
+FLAGS = re.IGNORECASE
+LONG_RE = re.compile(r"\b(long|buy|bull\w*|blej\w*|rritj\w*)\b", FLAGS)
+SHORT_RE = re.compile(r"\b(short|sell|bear\w*|shit\w*|rënie|renie)\b", FLAGS)
+FAST_RE = re.compile(r"(shpejt|fast|quick|scalp|menjëherë|menjehere|intraday)", FLAGS)
+SWING_RE = re.compile(r"(swing|afatgjat)", FLAGS)
+SAFE_RE = re.compile(r"(i sigurt|e sigurt|safe|konservativ|low risk|pa rrezik)", FLAGS)
+LEV_RE = re.compile(r"(\d{1,3})\s*x\b|lev\w*\s*(\d{1,3})", FLAGS)
 
 
 class DrawStrategyRequest(BaseModel):
     symbol: str = "BTC/USDT"
     timeframe: str = "15m"
-    prompt: str = ""  # nuk përdoret: drejtimi del nga struktura e tregut
+    prompt: str = ""
     use_rag: bool = True  # nuk përdoret ende
+
+
+def parse_intent(prompt: str) -> Dict[str, Any]:
+    wants_long = bool(LONG_RE.search(prompt))
+    wants_short = bool(SHORT_RE.search(prompt))
+    direction: Optional[str] = None
+    if wants_long != wants_short:
+        direction = "LONG" if wants_long else "SHORT"
+
+    leverage = 1
+    match = LEV_RE.search(prompt)
+    if match:
+        leverage = max(1, int(match.group(1) or match.group(2)))
+
+    style = "default"
+    if FAST_RE.search(prompt):
+        style = "scalp"
+    elif SWING_RE.search(prompt):
+        style = "swing"
+
+    return {
+        "direction": direction,
+        "leverage": leverage,
+        "style": style,
+        "safe": bool(SAFE_RE.search(prompt)),
+    }
 
 
 def _flag_mitigated(zones: List[Dict[str, Any]], ohlcv: List[List[Any]]) -> None:
@@ -38,10 +75,11 @@ def _fmt(v: float) -> float:
     return round(v, 2 if v >= 1 else 6)
 
 
-@router.post("/draw-strategy", summary="Vizaton planin nga zonat e pamitiguara SMC")
+@router.post("/draw-strategy", summary="Vizaton planin nga zonat SMC dhe kërkesa e përdoruesit")
 async def draw_strategy(req: DrawStrategyRequest):
     symbol = _normalize_symbol(req.symbol)
     timeframe = req.timeframe.strip()
+    intent = parse_intent(req.prompt or "")
     try:
         service = get_exchange_service()
         ticker = await service.fetch_ticker(symbol)
@@ -51,18 +89,19 @@ async def draw_strategy(req: DrawStrategyRequest):
             raise HTTPException(status_code=400, detail=f"Nuk u lexua çmimi për {symbol}.")
 
         smc = SmartMoneyAnalyzer(ohlcv)
-        obs = [dict(z, kind="OB") for z in smc.detect_order_blocks()]
-        fvgs = [dict(z, kind="FVG") for z in smc.detect_fair_value_gaps()]
-        zones = obs + fvgs
+        zones = [dict(z, kind="OB") for z in smc.detect_order_blocks()]
+        zones += [dict(z, kind="FVG") for z in smc.detect_fair_value_gaps()]
         _flag_mitigated(zones, ohlcv)
 
         def valid_side(z: Dict[str, Any]) -> bool:
-            # zonë blerëse poshtë çmimit, zonë shitëse sipër çmimit
             return z["top"] < price if "BULLISH" in z["type"] else z["bottom"] > price
 
         active = [z for z in zones if not z["mitigated"] and valid_side(z)]
+        if intent["direction"]:
+            wanted = "BULLISH" if intent["direction"] == "LONG" else "BEARISH"
+            active = [z for z in active if wanted in z["type"]]
         if not active:
-            raise HTTPException(status_code=404, detail="Nuk ka zonë të pamitiguar. Nuk ka plan.")
+            raise HTTPException(status_code=404, detail="Nuk ka zonë të pamitiguar për këtë kërkesë.")
         active.sort(key=lambda z: abs(z["zone_price"] - price))
 
         analyzer = AITradingAnalyzer(
@@ -72,17 +111,43 @@ async def draw_strategy(req: DrawStrategyRequest):
         )
         setup = analyzer.generate_trade_setup()
         bullish = setup["bias"] == "BULLISH"
+        sign = 1 if bullish else -1
         direction = "LONG" if bullish else "SHORT"
-        entry, sl, tp2 = setup["entry_price"], setup["stop_loss"], setup["take_profit"]
-        tp1 = _fmt(entry + (tp2 - entry) * 0.5)
+        entry, sl = setup["entry_price"], setup["stop_loss"]
+        risk = abs(entry - sl)
+
+        r1, r2 = {"scalp": (0.75, 1.5), "swing": (1.5, 3.0)}.get(intent["style"], (1.17, 2.33))
+        tp1 = _fmt(entry + sign * risk * r1)
+        tp2 = _fmt(entry + sign * risk * r2)
+
+        # Leva: e kufizuar nga sistemi, nga "i sigurt" dhe nga distanca e SL
+        sl_pct = risk / entry * 100.0
+        requested = intent["leverage"]
+        applied = min(requested, 2 if intent["safe"] else MAX_LEVERAGE)
+        fits = max(1, math.floor(100.0 / (sl_pct * 1.25))) if sl_pct > 0 else 1
+        applied = max(1, min(applied, fits))
+
+        notes: List[str] = ["S'ka garanci fitimi."]
+        if intent["style"] == "scalp":
+            notes.append("'Shpejt' do të thotë objektiva më të afërt (1.5R), jo fitim më të sigurt.")
+        if requested > applied:
+            notes.append(f"Leva {requested}x u ul në {applied}x (maksimumi {MAX_LEVERAGE}x dhe SL para likuidimit).")
+        if applied > 1:
+            liq = _fmt(entry * (1 - sign / applied))
+            notes.append(
+                f"Me {applied}x: SL ≈ -{sl_pct * applied:.0f}% e marzhit, "
+                f"TP2 ≈ +{abs(tp2 - entry) / entry * 100 * applied:.0f}%. Likuidimi afër {liq} (përafërt)."
+            )
         best = active[0]
+        notes.append(f"Zona më e afërt e pamitiguar: {best['kind']} {_fmt(best['bottom'])}-{_fmt(best['top'])}.")
+
         last = len(ohlcv) - 1
         good, bad = "#22C55E", "#EF4444"
-
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "direction": direction,
+            "leverage": applied,
             "lines": [
                 {"label": "Entry", "price": entry, "color": "#38BDF8", "style": "dashed"},
                 {"label": "SL", "price": sl, "color": bad, "style": "solid"},
@@ -110,19 +175,15 @@ async def draw_strategy(req: DrawStrategyRequest):
                 }
             ],
             "trade_plan": {
-                "title": f"{symbol} {timeframe} • {direction}",
+                "title": f"{symbol} {timeframe} • {direction} • {applied}x",
                 "entry_zone": f"{_fmt(best['bottom'])} - {_fmt(best['top'])}",
                 "stop_loss": sl,
                 "target_1": tp1,
                 "target_2": tp2,
                 "target_3": None,
-                "risk_reward": setup["risk_reward_ratio"],
+                "risk_reward": f"1:{r2}",
                 "invalidation": f"Mbyllje qiriu përtej {sl}",
-                "reasoning": (
-                    f"Zona e pamitiguar më e afërt: {best['kind']} "
-                    f"{_fmt(best['bottom'])}-{_fmt(best['top'])}. Hyrja në mesin e zonës, "
-                    "SL pas saj. Plan mekanik nga struktura, jo parashikim dhe jo i testuar historikisht."
-                ),
+                "reasoning": " ".join(notes),
             },
         }
     except HTTPException:
